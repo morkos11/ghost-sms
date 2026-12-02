@@ -61,14 +61,14 @@ page=op.open(B+"/login").read().decode(); nonce=__import__("re").search(r'type=h
 login_resp=op.open(urllib.request.Request(B+"/login",urllib.parse.urlencode({"username":"admin","password":"e2e-admin-pass-9123","captcha":"123456","nonce":nonce}).encode(),method="POST"))
 assert login_resp.status==200 and op.open(B+"/").status==200, "admin login with username/password/captcha failed"
 with psycopg.connect(dsn) as db:
-    assert b"pbkdf2_sha256$310000$" in db.execute("select password_hash from app_users where username='admin'").fetchone()[0]
+    _h=db.execute("select password_hash from app_users where username='admin'").fetchone()[0]; _h=_h.encode() if isinstance(_h,str) else _h; assert b"pbkdf2_sha256$310000$" in _h
 # captcha is self-hosted and answer is not exposed in login HTML, but rendered by own SVG endpoint
 page2=op.open(B+"/login").read().decode(); n2=__import__("re").search(r'type=hidden name=nonce value="([^"]+)',page2).group(1)
 assert "123456" not in page2 and "/captcha/"+n2+".svg" in page2 and "Numeric captcha" in page2
 try: op.open(urllib.request.Request(B+"/login",urllib.parse.urlencode({"username":"nope","password":"wrong","captcha":"000000","nonce":n2}).encode(),method="POST"))
 except Exception as ex: assert getattr(ex,"code",0)==401
 # client role isolation: account for panel2
-import main as auth_module
+from app.auth import passwords as auth_module
 with psycopg.connect(dsn,autocommit=True) as c:
     c.execute("insert into app_users(username,password_hash,role,client_id) values('scopeclient',%s,'client',(select id from clients where system_id='panel2')) on conflict(username) do update set password_hash=excluded.password_hash,client_id=excluded.client_id",(auth_module.hash_password('scope-client-password-91'),))
 clientop=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
@@ -184,6 +184,7 @@ new_sys='flow_'+secrets.token_hex(4)
 op.open(B+"/clients", urllib.parse.urlencode({"name":"Auth flow test","system_id":new_sys,"password":"smpp-test-secret","login_username":new_user,"login_password":"unique-client-password-123","balance":"10","rate_in":"0.01","rate_out":"0.02","payout_rate":"0.003","payout_period":"weekly"}).encode())
 with psycopg.connect(dsn) as db:
     client_auth_row=db.execute("select u.password_hash,c.password from app_users u join clients c on c.id=u.client_id where u.username=%s",(new_user,)).fetchone()
+    client_auth_row=tuple(x.encode() if isinstance(x,str) else x for x in client_auth_row) if client_auth_row else client_auth_row
     assert client_auth_row and client_auth_row[0].startswith(b"pbkdf2_sha256$310000$") and client_auth_row[1]==b"smpp-test-secret", "client account password hashing or SMPP credential separation failed"
 newop=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 np=newop.open(B+"/login").read().decode(); nn=__import__("re").search(r'type=hidden name=nonce value="([^"]+)',np).group(1)
