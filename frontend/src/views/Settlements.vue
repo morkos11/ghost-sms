@@ -26,7 +26,7 @@ onMounted(async () => { clients.value = await api('/api/ui/clients'); if (client
     <button type="submit">Refresh preview</button>
   </form>
   <div v-if="p" class="cards">
-    <div class="card"><h3>Date range</h3><p>{{ p.from_date }} → {{ p.to_date }}</p></div>
+    <div class="card"><h3>Date range</h3><p style="font-size:17px">{{ p.from_date }} → {{ p.to_date }}</p></div>
     <div class="card"><h3>Messages</h3><p>{{ p.sms_count }}</p></div>
     <div class="card"><h3>Earnings</h3><p>{{ money(p.earnings) }}</p></div>
     <div class="card"><h3>Already paid</h3><p>{{ money(p.settled) }}</p></div>

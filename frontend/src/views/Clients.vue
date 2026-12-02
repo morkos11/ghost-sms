@@ -38,7 +38,7 @@ onMounted(load)
     <button>Add client</button>
   </form>
   <div v-if="error" class="err">{{ error }}</div>
-  <table>
+  <div class="wrap"><table>
     <thead><tr><th>ID</th><th>Name</th><th>SMPP user</th><th>API key</th><th>Balance</th><th>Rate in/out</th><th>Payout rate / period</th><th>Numbers</th><th>Failed SMS view</th><th>Top up</th></tr></thead>
     <tbody>
       <tr v-for="r in rows" :key="r.id">
@@ -49,5 +49,5 @@ onMounted(load)
         <td><form class="inline" @submit.prevent="topup(r)"><input v-model="topups[r.id]" placeholder="10" size="4"><button>+</button></form></td>
       </tr>
     </tbody>
-  </table>
+  </table></div>
 </template>
