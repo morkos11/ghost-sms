@@ -19,4 +19,4 @@ Set `ADMIN_USERNAME`, a unique `ADMIN_PASSWORD`, and a random `SESSION_SECRET` i
 
 ## Current development note
 
-Upstream SMPP ingest and webhook delivery are under fix in the initial GitHub snapshot. A follow-up commit will record the completed repairs and PostgreSQL end-to-end verification.
+Upstream SMPP ingest and webhook delivery passed PostgreSQL end-to-end verification on the current build. Initial commit history notes these areas were under fix before the fixes were completed.
