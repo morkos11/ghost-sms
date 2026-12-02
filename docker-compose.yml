@@ -1,0 +1,20 @@
+services:
+  ghost-sms-db:
+    image: postgres:16
+    restart: unless-stopped
+    environment: {POSTGRES_USER: switch, POSTGRES_PASSWORD: "${DB_PASSWORD:-switch}", POSTGRES_DB: switch}
+    volumes: [ghost-sms-pgdata:/var/lib/postgresql/data]
+    healthcheck: {test: ["CMD-SHELL","pg_isready -U switch"], interval: 5s, retries: 10}
+  ghost-sms-app:
+    build: .
+    restart: unless-stopped
+    depends_on: {ghost-sms-db: {condition: service_healthy}}
+    environment:
+      DATABASE_URL: postgresql://switch:${DB_PASSWORD:-switch}@ghost-sms-db:5432/switch
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-change-me-admin}"
+      ADMIN_USERNAME: "${ADMIN_USERNAME:-admin}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env}"
+      SESSION_SECRET: "${SESSION_SECRET:?Set SESSION_SECRET in .env}"
+      UPSTREAM_TOKEN: "${UPSTREAM_TOKEN:-change-me-upstream}"
+    ports: ["8000:8000","2775:2775"]
+volumes: {ghost-sms-pgdata: {}}
