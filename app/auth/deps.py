@@ -18,6 +18,12 @@ def caller_ip(request: Request):
     fwd = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
     return fwd or (request.client.host if request.client else None)
 def ui_auth(request: Request):
-    u=session_user(request)
-    if not u or u['role']!='admin': raise HTTPException(303, headers={"Location": "/login"})
-    request.state.user=u
+    """Admin web session (cookie). 401 JSON so the Vue app can send the user to the login page."""
+    u = session_user(request)
+    if not u or u["role"] != "admin": raise HTTPException(401, "login required")
+    request.state.user = u
+    return u
+def client_session(request: Request):
+    u = session_user(request)
+    if not u or u["role"] != "client": raise HTTPException(401, "login required")
+    return u

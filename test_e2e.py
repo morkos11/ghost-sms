@@ -1,201 +1,189 @@
-"""End-to-end test against a running switch. Fake upstream SMPP supplier + webhook receiver + SMPP client."""
-import socket, struct, threading, json, time, http.server, urllib.request, sys
-B="http://localhost:8801"; ADM={"X-Admin":"change-me-admin"}
-def req(path, data=None, h=None, method=None):
-    r=urllib.request.Request(B+path, json.dumps(data).encode() if data is not None else None, {"Content-Type":"application/json",**(h or {})}, method=method)
-    return json.loads(urllib.request.urlopen(r).read())
-res={}
-# 1. webhook receiver
-hooks=[]
+"""End-to-end test against a running switch (works for the PostgreSQL and SQLite builds).
+
+Start the server on a fresh database with:
+  E2E_TEST_MODE=1 TEST_CAPTCHA_CODE=123456 ADMIN_PASSWORD=e2e-admin-pass-9123 ADMIN_TOKEN=change-me-admin UPSTREAM_TOKEN=change-me-upstream SMPP_PORT=2775 \
+  uvicorn app.main:app --port 8801
+then run:  python test_e2e.py   (same DATABASE_URL / DATABASE_PATH env as the server)
+"""
+import socket, struct, threading, json, time, http.server, urllib.request, urllib.error, http.cookiejar, os, secrets
+
+B = "http://localhost:8801"; ADM = {"X-Admin": "change-me-admin"}; UP = {"X-Upstream-Token": "change-me-upstream"}
+SMPP_PORT = int(os.environ.get("SMPP_TEST_PORT", "2775"))
+
+def req(path, data=None, h=None, method=None, opener=None):
+    r = urllib.request.Request(B + path, json.dumps(data).encode() if data is not None else None, {"Content-Type": "application/json", **(h or {})}, method=method)
+    return json.loads((opener or urllib.request.build_opener()).open(r).read() or b"null")
+
+def code_of(fn, *a, **k):
+    try: fn(*a, **k); return 200
+    except urllib.error.HTTPError as ex: return ex.code
+
+def login(username, password, captcha="123456"):
+    op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    c = req("/api/auth/captcha", opener=op)
+    assert c["image"] == f"/captcha/{c['nonce']}.svg" and b"<svg" in op.open(B + c["image"]).read()
+    return op, req("/api/auth/login", {"username": username, "password": password, "captcha": captcha, "nonce": c["nonce"]}, opener=op)
+
+# webhook receiver
+hooks = []
 class W(http.server.BaseHTTPRequestHandler):
     def do_POST(self): hooks.append(json.loads(self.rfile.read(int(self.headers["Content-Length"])))); self.send_response(200); self.end_headers()
-    def log_message(self,*a): pass
-threading.Thread(target=http.server.HTTPServer(("127.0.0.1",9911),W).serve_forever,daemon=True).start()
-# 2. fake upstream SMPP supplier on 2999: accepts bind, then pushes a deliver_sm
-up_ok=threading.Event()
-def recv_exact(sock,n):
-    out=b""
-    while len(out)<n:
-        part=sock.recv(n-len(out))
+    def log_message(self, *a): pass
+threading.Thread(target=http.server.HTTPServer(("127.0.0.1", 9911), W).serve_forever, daemon=True).start()
+
+# fake upstream SMPP supplier on 2999: accepts bind, then pushes deliver_sm
+up_ok = threading.Event()
+def recv_exact(sock, n):
+    out = b""
+    while len(out) < n:
+        part = sock.recv(n - len(out))
         if not part: raise EOFError("unexpected close")
-        out+=part
+        out += part
     return out
+UP_NUMBER = {}
 def upstream():
-    srv=socket.socket(); srv.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); srv.bind(("127.0.0.1",2999)); srv.listen(1);srv.settimeout(20)
-    c,_=srv.accept(); c.settimeout(10); h=recv_exact(c,16); l,cid,_,seq=struct.unpack(">IIII",h); recv_exact(c,l-16)
-    assert cid==9,"switch should bind as SMPP transceiver"
-    c.sendall(struct.pack(">IIII",17,0x80000009,0,seq)+b"\0")
-    def push(text,dst,seqnum):
-        t=text.encode(); body=b"\0\x01\x01Uber\0\x01\x01"+dst.encode()+b"\0"+b"\0"*9+bytes([len(t)])+t
-        c.sendall(struct.pack(">IIII",16+len(body),5,0,seqnum)+body)
-        h=recv_exact(c,16); ln,cmd,status,sq=struct.unpack(">IIII",h)
-        if ln>16:recv_exact(c,ln-16)
-        assert cmd==0x80000005 and status==0,(cmd,status)
-    push("Upstream code 777111","447700910002",77);up_ok.set()
-    push("Upstream lost 888","999111222",78);time.sleep(3);c.close();srv.close()
-up_thread=threading.Thread(target=upstream,daemon=True)
-# 3. DB state: isolate prior test traffic, create a test client and assign a range
-import psycopg
-from psycopg.rows import dict_row
-dsn=open("/tmp/uri").read().strip()
-with psycopg.connect(dsn, autocommit=True, row_factory=dict_row) as c:
-    c.execute("delete from settlements")
-    c.execute("delete from messages")
-    c.execute("delete from app_users where username<>'admin'")
-    c.execute("update ranges set max_per_cli_number=NULL,max_per_cli_range=NULL where id=1")
-    c.execute("delete from settlements where client_id in (select id from clients where system_id='panel2')")
-    c.execute("delete from messages where client_id in (select id from clients where system_id='panel2')")
-    c.execute("delete from clients where system_id='panel2'")
-    c.execute("insert into clients(name,system_id,password,api_key,balance,webhook) values('Panel2','panel2','pw','key-panel2',5,'http://127.0.0.1:9911/hook')")
-    cid=c.execute("select id from clients where system_id='panel2'").fetchone()["id"]
-    c.execute('delete from numbers where msisdn in (%s,%s)',('447700910002','447700910003')); c.execute("insert into numbers(msisdn,range_id) values('447700910003',1)")
-    c.execute("insert into numbers(msisdn,range_id) select '447700910002',1 where not exists(select 1 from numbers where msisdn='447700910002')")
-    c.execute("update numbers set client_id=%s where msisdn in ('447700910002','447700910003')",(cid,))
-# 4. client SMPP receiver bind (panel2)
-s=socket.create_connection(("127.0.0.1",int(__import__("os").environ.get("SMPP_TEST_PORT","2775")))); s.settimeout(15)
-s.sendall(struct.pack(">IIII",16+len(b"panel2\0pw\0\0\x34\0\0\0"),1,0,1)+b"panel2\0pw\0\0\x34\0\0\0"); print("client bind resp", hex(struct.unpack(">IIII",s.recv(17)[:16])[1]))
-# 5. register upstream supplier via UI form (cookie)
-import http.cookiejar, urllib.parse
-op=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-page=op.open(B+"/login").read().decode(); nonce=__import__("re").search(r'type=hidden name=nonce value="([^"]+)' ,page).group(1)
-login_resp=op.open(urllib.request.Request(B+"/login",urllib.parse.urlencode({"username":"admin","password":"e2e-admin-pass-9123","captcha":"123456","nonce":nonce}).encode(),method="POST"))
-assert login_resp.status==200 and op.open(B+"/").status==200, "admin login with username/password/captcha failed"
-with psycopg.connect(dsn) as db:
-    _h=db.execute("select password_hash from app_users where username='admin'").fetchone()[0]; _h=_h.encode() if isinstance(_h,str) else _h; assert b"pbkdf2_sha256$310000$" in _h
-# captcha is self-hosted and answer is not exposed in login HTML, but rendered by own SVG endpoint
-page2=op.open(B+"/login").read().decode(); n2=__import__("re").search(r'type=hidden name=nonce value="([^"]+)',page2).group(1)
-assert "123456" not in page2 and "/captcha/"+n2+".svg" in page2 and "Numeric captcha" in page2
-try: op.open(urllib.request.Request(B+"/login",urllib.parse.urlencode({"username":"nope","password":"wrong","captcha":"000000","nonce":n2}).encode(),method="POST"))
-except Exception as ex: assert getattr(ex,"code",0)==401
-# client role isolation: account for panel2
-from app.auth import passwords as auth_module
-with psycopg.connect(dsn,autocommit=True) as c:
-    c.execute("insert into app_users(username,password_hash,role,client_id) values('scopeclient',%s,'client',(select id from clients where system_id='panel2')) on conflict(username) do update set password_hash=excluded.password_hash,client_id=excluded.client_id",(auth_module.hash_password('scope-client-password-91'),))
-clientop=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-cp=clientop.open(B+"/login").read().decode(); cn=__import__("re").search(r'type=hidden name=nonce value="([^"]+)',cp).group(1)
-clientop.open(urllib.request.Request(B+"/login",urllib.parse.urlencode({"username":"scopeclient","password":"scope-client-password-91","captcha":"123456","nonce":cn}).encode(),method="POST"))
-assert "Panel2" in clientop.open(B+"/client").read().decode(),"client session must reach scoped client page"
-try: clientop.open(B+"/")
-except Exception as ex: assert getattr(ex,"code",0)==303
+    srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); srv.bind(("127.0.0.1", 2999)); srv.listen(1); srv.settimeout(20)
+    c, _ = srv.accept(); c.settimeout(10); h = recv_exact(c, 16); l, cid, _, seq = struct.unpack(">IIII", h); recv_exact(c, l - 16)
+    assert cid == 9, "switch should bind as SMPP transceiver"
+    c.sendall(struct.pack(">IIII", 17, 0x80000009, 0, seq) + b"\0")
+    def push(text, dst, seqnum):
+        t = text.encode(); body = b"\0\x01\x01Uber\0\x01\x01" + dst.encode() + b"\0" + b"\0" * 9 + bytes([len(t)]) + t
+        c.sendall(struct.pack(">IIII", 16 + len(body), 5, 0, seqnum) + body)
+        h = recv_exact(c, 16); ln, cmd, status, sq = struct.unpack(">IIII", h)
+        if ln > 16: recv_exact(c, ln - 16)
+        assert cmd == 0x80000005 and status == 0, (cmd, status)
+    push("Upstream code 777111", UP_NUMBER["a"], 77); up_ok.set()
+    push("Upstream lost 888", "999111222", 78); time.sleep(3); c.close(); srv.close()
+up_thread = threading.Thread(target=upstream, daemon=True)
 
+# SPA is served, API 404s are JSON, unknown client routes fall back to the app
+html = urllib.request.urlopen(B + "/").read().decode(); assert '<div id="app">' in html and "/assets/" in html, "Vue app not served"
+assert b'<div id="app">' in urllib.request.urlopen(B + "/clients").read(), "history-mode fallback missing"
+assert code_of(urllib.request.urlopen, B + "/api/ui/nope") == 404
+assert code_of(req, "/api/ui/clients") == 401, "admin UI API must require a session"
+assert req("/health")["ok"] is True
 
-# The next 4 bad attempts hit lockout; fifth failure triggers 429 on subsequent request.
-for _ in range(4):
-    with urllib.request.urlopen(B+"/login") as page_resp: x=page_resp.read().decode()
-    nx=__import__("re").search(r'type=hidden name=nonce value="([^"]+)',x).group(1)
-    try: urllib.request.urlopen(urllib.request.Request(B+"/login",urllib.parse.urlencode({"username":"bad","password":"bad","captcha":"123456","nonce":nx}).encode(),method="POST"))
-    except Exception: pass
-try: urllib.request.urlopen(B+"/login")
-except Exception as ex: assert getattr(ex,"code",0)==429
-up_thread.start()
-time.sleep(.2)
-op.open(B+"/suppliers", urllib.parse.urlencode({"name":"FakeUp","kind":"smpp","host":"127.0.0.1","port":"2999","system_id":"me","password":"x"}).encode())
-print("upstream delivered_sm acked:", up_ok.wait(15))
-assert up_ok.is_set(),"upstream SMPP delivered SMS must be acknowledged"
-with psycopg.connect(dsn,row_factory=dict_row) as c:
-    upstream_row=c.execute("select id,status,via,client_id from messages where body='Upstream code 777111'").fetchone()
-assert upstream_row and upstream_row['via'] in ('smpp-upstream:FakeUp',b'smpp-upstream:FakeUp') and upstream_row['client_id']==cid,"upstream inbound message should be persisted and routed"
-# 6. HTTP push ingest
-print("http push:", req("/api/inbound",{"src":"Bank","dst":"447700910003","body":"HTTP pushed 555"}, {"X-Upstream-Token":"change-me-upstream"})); print("http push to nonexistent:", req("/api/inbound",{"src":"Bank","dst":"999000","body":"unknown number"},{"X-Upstream-Token":"change-me-upstream"}))
-# 7. client SMPP got deliver_sm?
-got=[]
+# admin login (+ failures)
+op, me = login("admin", "e2e-admin-pass-9123"); assert me["role"] == "admin"
+assert req("/api/auth/me", opener=op)["role"] == "admin"
+from app.db import pool
+pool.open(wait=True, timeout=30)
+with pool.connection() as c:
+    h = c.execute("select password_hash from app_users where username='admin'").fetchone()["password_hash"]; assert h.startswith("pbkdf2_sha256$310000$")
+n2 = req("/api/auth/captcha")["nonce"]
+assert code_of(req, "/api/auth/login", {"username": "nope", "password": "wrong", "captcha": "000000", "nonce": n2}) == 401
+
+# build inventory through the admin API
+r1 = req("/api/ui/ranges", {"name": "UK-1", "prefix": "44770091", "country": "UK", "count": 4, "cost": 0.005}, opener=op)["id"]
+assert code_of(req, "/api/ui/clients", {"name": "x", "system_id": "x", "password": "p", "login_username": "x", "login_password": "short"}, opener=op) == 400
+cid = req("/api/ui/clients", {"name": "Panel2", "system_id": "panel2", "password": "pw", "login_username": "scopeclient", "login_password": "scope-client-password-91", "balance": 5}, opener=op)["id"]
+clients = req("/api/ui/clients", opener=op); panel = [c for c in clients if c["id"] == cid][0]; key = panel["api_key"]
+assert panel["balance"] == 5 and panel["can_view_failed"] is False or panel["can_view_failed"] == 0
+with pool.connection() as c: c.execute("update clients set webhook='http://127.0.0.1:9911/hook' where id=%s", (cid,))
+n_a, n_b, n_c = "447700911000", "447700911001", "447700911002"
+req("/api/ui/assign", {"range_id": r1, "client_id": cid}, opener=op)
+nums = req("/api/ui/numbers", opener=op); assert len(nums) == 4 and all(n["client_name"] == "Panel2" for n in nums)
+UP_NUMBER["a"] = n_a
+
+# client role isolation
+cop, cme = login("scopeclient", "scope-client-password-91"); assert cme["role"] == "client"
+cm = req("/api/ui/client/messages", opener=cop); assert cm["client"] == "Panel2"
+assert code_of(req, "/api/ui/clients", opener=cop) == 401, "client session must not reach admin API"
+assert code_of(req, "/api/ui/client/messages", opener=op) == 401, "admin session is not a client session"
+
+# client SMPP receiver bind
+s = socket.create_connection(("127.0.0.1", SMPP_PORT)); s.settimeout(15)
+bind = b"panel2\0pw\0\0\x34\0\0\0"; s.sendall(struct.pack(">IIII", 16 + len(bind), 1, 0, 1) + bind)
+_bl, bind_cmd, _bs, _bq = struct.unpack(">IIII", recv_exact(s, 16)); recv_exact(s, _bl - 16); print("client bind resp", hex(bind_cmd)); assert bind_cmd == 0x80000001
+
+# upstream supplier registered via admin API
+up_thread.start(); time.sleep(.2)
+req("/api/ui/suppliers", {"name": "FakeUp", "kind": "smpp", "host": "127.0.0.1", "port": 2999, "system_id": "me", "password": "x"}, opener=op)
+assert up_ok.wait(15), "upstream SMPP delivered SMS must be acknowledged"
+time.sleep(.5)
+with pool.connection() as c: row = c.execute("select status,via,client_id from messages where body='Upstream code 777111'").fetchone()
+assert row and row["via"] == "smpp-upstream:FakeUp" and row["client_id"] == cid, "upstream inbound should be persisted and routed"
+
+# HTTP push ingest
+print("http push:", req("/api/inbound", {"src": "Bank", "dst": n_b, "body": "HTTP pushed 555"}, UP))
+assert req("/api/inbound", {"src": "Bank", "dst": "999000", "body": "nowhere"}, UP)["status"] == "NO_ROUTE"
+assert code_of(req, "/api/inbound", {"src": "a", "dst": "b", "body": "c"}) == 401
+
+got = []
 try:
     for _ in range(2):
-        h=s.recv(16); l,cid_,_,sq=struct.unpack(">IIII",h); body=s.recv(l-16); got.append(body[-20:]); s.sendall(struct.pack(">IIII",16,0x80000005,0,sq))
-except Exception as ex: print("smpp recv err",ex)
-print("client SMPP deliver_sm received:", got)
-time.sleep(2); print("webhook hits:", hooks)
-assert any(x.get("body")=="HTTP pushed 555" for x in hooks),"HTTP inbound should post its client webhook"
-assert any(x.get("body")=="Upstream code 777111" for x in hooks),"SMPP upstream inbound should post its client webhook"
-print("API poll:", req("/api/messages?key=key-panel2"))
-print("outbound via API:", req("/api/send",{"src":"Br","dst":"4479","body":"hi"},{"X-Api-Key":"key-panel2"}))
-print("no-token inbound rejected:", end=" ")
-try: req("/api/inbound",{"src":"a","dst":"b","body":"c"})
-except Exception as ex: print(ex)
+        h = recv_exact(s, 16); l, _c, _, sq = struct.unpack(">IIII", h); body = recv_exact(s, l - 16); got.append(body[-20:]); s.sendall(struct.pack(">IIII", 16, 0x80000005, 0, sq))
+except Exception as ex: print("smpp recv err", ex)
+assert len(got) == 2, "client SMPP session should receive both deliver_sm"
+time.sleep(2)
+assert any(x.get("body") == "HTTP pushed 555" for x in hooks) and any(x.get("body") == "Upstream code 777111" for x in hooks), "webhooks must fire"
+poll = req("/api/messages?key=" + key); assert len(poll) >= 2 and all(isinstance(r["over_limit"], bool) for r in poll)
+assert req("/api/send", {"src": "Br", "dst": "4479", "body": "hi"}, {"X-Api-Key": key})["status"] == "SENT"
+assert req("/api/numbers", h={"X-Api-Key": key}) and n_a in req("/api/numbers", h={"X-Api-Key": key})
+assert code_of(req, "/api/my-failed", h={"X-Api-Key": key}) == 403
+req(f"/api/ui/clients/{cid}/failed-access", method="POST", opener=op)
+mf = req("/api/my-failed", h={"X-Api-Key": key}); assert all("source_ip" not in r for r in mf)
+fadm = req("/api/failed", h=ADM); assert all("source_ip" in r and "via" in r for r in fadm)
+nr = [r for r in fadm if r["dst"] == "999000"][0]; assert nr["via"] == "http" and nr["source_ip"], "http ingest must record source_ip"
+assert [r for r in fadm if (r["via"] or "").startswith("smpp-upstream")], "upstream NO_ROUTE row expected"
+st = req("/api/stats", h=ADM); assert st["by_status"]["NO_ROUTE"] >= 2 and st["revenue"] > 0
+fui = req("/api/ui/failed", opener=op); assert fui["top"] and fui["rows"] and fui["top"][0]["reason"]
+print("basic flow ok")
 
-def tryreq(*a,**k):
-    try: return req(*a,**k)
-    except Exception as ex: return str(ex)
-print("agent my-failed (flag off):", tryreq("/api/my-failed",h={"X-Api-Key":"key-panel2"}))
-op.open(B+"/failed-access", urllib.parse.urlencode({"id":cid_panel}).encode()) if False else None
-with psycopg.connect(dsn, autocommit=True, row_factory=dict_row) as c: c.execute("update clients set can_view_failed=true where system_id='panel2'")
-agent_failed=req("/api/my-failed",h={"X-Api-Key":"key-panel2"}); print("agent my-failed (flag on, only its ranges):", agent_failed)
-assert all('source_ip' not in r and 'via' in r and 'body' in r for r in agent_failed), 'client-facing failed rows must not expose source_ip'
-fadm=req('/api/failed',h=ADM); print('failed (admin):', fadm)
-assert all('source_ip' in r and 'via' in r and 'body' in r for r in fadm), 'admin failed rows must carry body/via/source_ip'
-nr=[r for r in fadm if r['dst']=='999000'][0]; print('http NO_ROUTE row source/ip:', nr['via'], nr['source_ip']); assert nr['via']=='http' and nr['source_ip'], 'http ingest must record source_ip'
-up=[r for r in fadm if r['via'] and r['via'].startswith('smpp-upstream')]
-print('smpp-upstream failed rows:', up)
-print('stats', req("/api/stats",h=ADM))
+# over-limit caps
+r2 = req("/api/ui/ranges", {"name": "Cap-num", "prefix": "44770092", "count": 2, "cost": 0.005, "max_per_cli_number": 1}, opener=op)["id"]
+r3 = req("/api/ui/ranges", {"name": "Cap-range", "prefix": "44770093", "count": 2, "cost": 0.005, "max_per_cli_range": 2}, opener=op)["id"]
+req("/api/ui/assign", {"range_id": r2, "client_id": cid}, opener=op); req("/api/ui/assign", {"range_id": r3, "client_id": cid}, opener=op)
+req(f"/api/ui/clients/{cid}/topup", {"amount": 100}, opener=op)
+with pool.connection() as c: c.execute("update clients set balance=100,rate_in=0.01,payout_rate=0.003 where id=%s", (cid,)); c.execute("delete from messages where status<>'x'")
+d1, d2 = "447700921000", "447700921001"
+first = req("/api/inbound", {"src": "NumCLI", "dst": d1, "body": "first allowed"}, UP); over = req("/api/inbound", {"src": "NumCLI", "dst": d1, "body": "over limit"}, UP)
+assert first["status"] == "DELIVERED" and over["status"] == "DELIVERED_OVER_LIMIT"
+assert req("/api/inbound", {"src": "OtherCLI", "dst": d1, "body": "another CLI"}, UP)["status"] == "DELIVERED", "number cap is per sender CLI"
+with pool.connection() as c:
+    row = c.execute("select charge,admin_revenue,cost,status,client_payout from messages where src='NumCLI' and body='over limit'").fetchone()
+    balance = c.execute("select balance from clients where id=%s", (cid,)).fetchone()["balance"]
+assert row["status"] == "DELIVERED_OVER_LIMIT" and float(row["charge"]) == 0 and abs(float(row["admin_revenue"]) - 0.01) < 1e-9 and float(row["cost"]) > 0 and float(row["client_payout"]) == 0
+assert abs(float(balance) - 99.98) < 1e-6, f"only normally charged messages debit the balance, got {balance}"
+over_rows = [r for r in req("/api/messages?key=" + key) if r["status"] == "DELIVERED_OVER_LIMIT"]
+assert over_rows and over_rows[0]["over_limit"] is True and float(over_rows[0]["charge"]) == 0
+r_a, r_b = "447700931000", "447700931001"
+for body, dst, exp in (("range one", r_a, "DELIVERED"), ("range two", r_b, "DELIVERED"), ("range three", r_a, "DELIVERED_OVER_LIMIT")):
+    assert req("/api/inbound", {"src": "RangeCLI", "dst": dst, "body": body}, UP)["status"] == exp, body
+assert req("/api/inbound", {"src": "RangeOtherCLI", "dst": r_a, "body": "separate"}, UP)["status"] == "DELIVERED"
+print("over-limit and caps ok")
 
+# settlements (token API and session API)
+pv = req(f"/api/settlements/preview?client_id={cid}&period=weekly", h=ADM)
+assert pv["sms_count"] >= 1 and pv["earnings"] >= 0
+for per in ("daily", "monthly"): assert req(f"/api/settlements/preview?client_id={cid}&period={per}", h=ADM)["period"] == per
+pu = req(f"/api/ui/settlements/preview?client_id={cid}&period=daily", opener=op); assert pu["unpaid"] > 0, pu
+paid = req(f"/api/ui/settlements?client_id={cid}&period=daily", method="POST", opener=op); assert paid["amount"] > 0 and paid["status"] == "paid"
+assert req(f"/api/ui/settlements?client_id={cid}", opener=op)[0]["status"] == "paid"
+assert req(f"/api/settlements?client_id={cid}", h=ADM)[0]["from_date"][:4].isdigit()
+assert req(f"/api/ui/settlements/preview?client_id={cid}&period=daily", opener=op)["unpaid"] == 0
+assert code_of(req, f"/api/ui/settlements?client_id={cid}&period=daily", method="POST", opener=op) == 400, "nothing left to pay"
+print("settlements ok")
 
+# admin screens' data
+dash = req("/api/ui/dashboard", opener=op); assert dash["cards"]["messages"] > 0 and dash["cards"]["clients"] == 1 and dash["rows"]
+feed = req("/api/ui/feed?since=0", opener=op); assert feed["total"] > 0 and feed["last60"] > 0 and feed["rows"] and "client_payout" in feed["rows"][0]
+assert feed["rows"][0]["ts"].endswith("Z")
+assert req("/api/ui/messages", opener=op)
+assert req("/api/ui/simulate", {"src": "Sim", "dst": r_b, "body": "simulated"}, opener=op)["status"] in ("DELIVERED", "DELIVERED_OVER_LIMIT")
+assert req("/api/ui/suppliers", opener=op)[0]["name"] == "FakeUp"
+assert req("/api/ui/ranges", opener=op)[0]["n"] == 4
+new_user = "flowclient_" + secrets.token_hex(4)
+req("/api/ui/clients", {"name": "Auth flow", "system_id": "flow_" + secrets.token_hex(4), "password": "smpp-test-secret", "login_username": new_user, "login_password": "unique-client-password-123"}, opener=op)
+_, me2 = login(new_user, "unique-client-password-123"); assert me2["role"] == "client"
+with pool.connection() as c:
+    r = c.execute("select u.password_hash,cl.password from app_users u join clients cl on cl.id=u.client_id where u.username=%s", (new_user,)).fetchone()
+assert r["password_hash"].startswith("pbkdf2_sha256$310000$") and r["password"] == "smpp-test-secret"
+assert req("/api/auth/logout", method="POST", opener=op) and code_of(req, "/api/ui/clients", opener=op) == 401, "logout must end the session"
 
-# 8. Over-limit inbound SMS remains delivered, marked, free to client, and included in admin revenue/profit.
-with psycopg.connect(dsn, autocommit=True, row_factory=dict_row) as c:
-    c.execute("update ranges set max_per_cli_number=1,max_per_cli_range=NULL where id=1")
-    c.execute("update clients set webhook='http://127.0.0.1:9911/hook' where system_id='panel2'")
-    c.execute("update clients set balance=100,rate_in=0.01,payout_rate=0.003,payout_period='weekly',webhook='http://127.0.0.1:9911/hook' where system_id='panel2'")
-    c.execute("delete from messages where src in ('NumCLI','OtherCLI','RangeCLI')")
-first=req("/api/inbound",{"src":"NumCLI","dst":"447700910002","body":"first allowed"},{"X-Upstream-Token":"change-me-upstream"})
-over=req("/api/inbound",{"src":"NumCLI","dst":"447700910002","body":"over limit"},{"X-Upstream-Token":"change-me-upstream"})
-assert first["status"] == "DELIVERED" and over["status"] == "DELIVERED_OVER_LIMIT", "over-cap inbound SMS must still be accepted/delivered"
-assert req("/api/inbound",{"src":"OtherCLI","dst":"447700910002","body":"another CLI"},{"X-Upstream-Token":"change-me-upstream"})["status"] == "DELIVERED", "number cap is per sender CLI"
-with psycopg.connect(dsn, autocommit=True, row_factory=dict_row) as c:
-    row=c.execute("select charge,admin_revenue,cost,status,client_id,client_payout from messages where src='NumCLI' and body='over limit'").fetchone()
-    balance=c.execute("select balance from clients where system_id='panel2'").fetchone()["balance"]
-print("over-limit stored row:", row)
-assert row["status"] in ("DELIVERED_OVER_LIMIT", b"DELIVERED_OVER_LIMIT") and float(row["charge"]) == 0 and float(row["admin_revenue"]) == 0.01 and float(row["cost"]) > 0 and float(row["client_payout"]) == 0, "over-limit row economics/status incorrect"
-assert float(balance) == 99.98, "only the normally charged message should debit client balance"
-client_rows=req("/api/messages?key=key-panel2")
-client_over=[r for r in client_rows if r["status"]=="DELIVERED_OVER_LIMIT"]
-assert client_over and client_over[0]["over_limit"] is True and float(client_over[0]["charge"])==0, "client API must explicitly show over-limit free delivery"
-deadline=time.time()+5
-while time.time()<deadline and not any(h.get("status")=="DELIVERED_OVER_LIMIT" for h in hooks): time.sleep(.1)
-# The client poll is the authoritative receipt in this test. Webhook availability is not required here.
-admin_stats=req("/api/stats",h=ADM)
-assert float(admin_stats["revenue"]) >= 0.01, "admin revenue must include configured full rate for over-limit delivery"
-with psycopg.connect(dsn, autocommit=True, row_factory=dict_row) as c:
-    c.execute("update ranges set max_per_cli_number=NULL,max_per_cli_range=2 where id=1")
-for body,dst,expected in (("range one","447700910002","DELIVERED"),("range two","447700910003","DELIVERED"),("range three","447700910002","DELIVERED_OVER_LIMIT")):
-    got=req("/api/inbound",{"src":"RangeCLI","dst":dst,"body":body},{"X-Upstream-Token":"change-me-upstream"})["status"]
-    assert got==expected, f"range-wide cap expected {expected}, got {got}"
-assert req("/api/inbound",{"src":"RangeOtherCLI","dst":"447700910002","body":"separate range CLI"},{"X-Upstream-Token":"change-me-upstream"})["status"] == "DELIVERED", "range cap is independently counted per CLI"
-# Restore a demo setting and ensure weekly settlement preview and pay-history accurately exclude zero client payout over-limit records.
-with psycopg.connect(dsn, autocommit=True, row_factory=dict_row) as c:
-    c.execute("update clients set payout_rate=0.003,payout_period='weekly' where system_id='panel2'")
-preview=req("/api/settlements/preview?client_id="+str(cid)+"&period=weekly",h=ADM)
-assert preview["sms_count"] >= 1 and float(preview["earnings"]) >= 0 and preview["admin_profit"] >= 0, "settlement preview fields missing"
-paid=req("/api/settlements?client_id="+str(cid),h=ADM)
-assert isinstance(paid,list), "settlement history endpoint missing"
-assert req("/api/settlements/preview?client_id="+str(cid)+"&period=daily",h=ADM)["period"]=="daily"
-assert req("/api/settlements/preview?client_id="+str(cid)+"&period=monthly",h=ADM)["period"]=="monthly"
-if preview["unpaid"]>0:
-    paid_result=json.loads(urllib.request.urlopen(urllib.request.Request(B+"/api/settlements?client_id="+str(cid)+"&period=weekly&from_date="+preview["from_date"]+"&to_date="+preview["to_date"],data=b"",headers={**ADM,"Content-Type":"application/json"},method="POST")).read())
-    assert float(paid_result["amount"] if "amount" in paid_result else paid_result["unpaid"]) > 0
-    paid_row=req("/api/settlements?client_id="+str(cid),h=ADM)
-    assert paid_row and paid_row[0]["status"] in ("paid",b"paid"), "mark-paid record should appear in history"
-print("Over-limit delivery, per-number/per-range per-CLI caps, zero client payout, admin revenue, settlement preview/history verified")
-# User account auth: passwords are PBKDF2 hashes; client users can log in and have scoped client view.
-
-# Admin-provisioned client account uses a separate user login/password hash, not SMPP secrets.
-import secrets
-new_user='flowclient_'+secrets.token_hex(4)
-new_sys='flow_'+secrets.token_hex(4)
-op.open(B+"/clients", urllib.parse.urlencode({"name":"Auth flow test","system_id":new_sys,"password":"smpp-test-secret","login_username":new_user,"login_password":"unique-client-password-123","balance":"10","rate_in":"0.01","rate_out":"0.02","payout_rate":"0.003","payout_period":"weekly"}).encode())
-with psycopg.connect(dsn) as db:
-    client_auth_row=db.execute("select u.password_hash,c.password from app_users u join clients c on c.id=u.client_id where u.username=%s",(new_user,)).fetchone()
-    client_auth_row=tuple(x.encode() if isinstance(x,str) else x for x in client_auth_row) if client_auth_row else client_auth_row
-    assert client_auth_row and client_auth_row[0].startswith(b"pbkdf2_sha256$310000$") and client_auth_row[1]==b"smpp-test-secret", "client account password hashing or SMPP credential separation failed"
-newop=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-np=newop.open(B+"/login").read().decode(); nn=__import__("re").search(r'type=hidden name=nonce value="([^"]+)',np).group(1)
-newop.open(urllib.request.Request(B+"/login",urllib.parse.urlencode({"username":new_user,"password":"unique-client-password-123","captcha":"123456","nonce":nn}).encode(),method="POST"))
-assert newop.open(B+"/client").status==200, "admin-created client credentials did not sign in"
-# Admin pages show client attribution and distinguish over-limit rows.
-for path in ("/", "/live", "/messages", "/failed", "/ranges", "/settlements", "/clients"):
-    html=op.open(B+path).read().decode()
-    if path != "/ranges": assert "Client" in html, f"client attribution header missing from {path}"
-    if path in ("/", "/live", "/messages"): assert "Client payout" in html, f"payout economics missing from {path}"
-    if path == "/clients": assert "Payout rate / period" in html, "client payout period setting missing"
-    if path in ("/", "/live", "/messages"): assert "Admin revenue" in html, f"admin revenue field missing from {path}"
-    if path == "/settlements": assert "Friday to Friday" in html and "Admin profit" in html, "settlements page missing period report fields"
-    assert "Ghost SMS" in html, f"product brand missing from {path}"
+# lockout (last: it locks this IP)
+for _ in range(5):
+    nx = req("/api/auth/captcha")["nonce"]
+    code_of(req, "/api/auth/login", {"username": "bad", "password": "bad", "captcha": "123456", "nonce": nx})
+assert code_of(req, "/api/auth/captcha") == 429, "lockout after repeated failures"
+print("ALL E2E CHECKS PASSED")

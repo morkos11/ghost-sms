@@ -15,5 +15,5 @@ def route_inbound(src, dst, body, via="http", source_ip=None):
         if not over_limit: c.execute("update clients set balance=balance-%s where id=%s",(n["rate_in"],n["client_id"]))
         status="DELIVERED_OVER_LIMIT" if over_limit else "DELIVERED"
         mid=c.execute("insert into messages(direction,src,dst,body,client_id,range_id,status,charge,admin_revenue,client_payout,cost,via,source_ip) values('IN',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning id",(src,dst,body,n["client_id"],n["range_id"],status,charge,admin_revenue,client_payout,n["cost"],via,source_ip)).fetchone()["id"]
-    dispatch(n["client_id"], n["webhook"].decode("utf-8",errors="replace") if isinstance(n["webhook"],bytes) else n["webhook"],mid,src,dst,body,status,charge,over_limit)
+    dispatch(n["client_id"], n["webhook"],mid,src,dst,body,status,charge,over_limit)
     return status

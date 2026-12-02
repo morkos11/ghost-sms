@@ -12,7 +12,6 @@ def dispatch(client_id, webhook, mid, src, dst, body, status="DELIVERED", charge
     if webhook: threading.Thread(target=post_webhook, args=(webhook, {"id": mid, "src": src, "dst": dst, "body": body, "status": status, "charge": charge, "over_limit": over_limit}), daemon=True).start()
 def post_webhook(url, payload):
     import json, urllib.request
-    if isinstance(url,bytes): url=url.decode("utf-8",errors="replace")
     for delay in (0, 2, 10, 30):
         time.sleep(delay)
         try:
